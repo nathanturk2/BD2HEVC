@@ -69,6 +69,92 @@ class VideoNavigationTests(unittest.TestCase):
                     [(pts & ~511, spn) for pts, spn in points],
                 )
 
+    def test_clpi_can_have_no_seek_table(self):
+        data = bytearray(b"HDMV0200" + bytes(28))
+        navigation.write_be32(data, 16, 28)
+        navigation.write_be32(data, 20, 32)
+        self.assertEqual(navigation.parse_clpi_cpi_entries(data), [])
+
+    def test_multi_stream_index_rebuild_keeps_present_secondary_maps(self):
+        original = self._multi_stream_clpi()
+        points = {0x1011: [(377820000, 6), (377910090, 72)],
+                  0x1B00: [(377820000, 20), (377985000, 93)]}
+        indexed = navigation.rebuild_clpi_seek_maps(original, points, preserve_size=True)
+        self.assertEqual(len(indexed), len(original))
+        for seek_map in navigation.parse_clpi_cpi_entries(indexed):
+            self.assertEqual(
+                [(pts, spn) for pts, spn, _ in navigation.iter_clpi_seek_points(seek_map)],
+                [(pts & ~511, spn) for pts, spn in points.pop(seek_map["pid"])],
+            )
+        self.assertFalse(points)
+
+    def test_converter_omits_absent_secondary_seek_map(self):
+        original = self._multi_stream_clpi()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            recorded = root / "00001.m2ts"
+            recorded.write_bytes(bytes(192 * 100))
+            index = root / "00001.clpi"
+            index.write_bytes(original)
+            with mock.patch.object(navigation, "probe_m2ts_seek_maps",
+                                   return_value={0x1011: [(377820000, 6), (377910090, 72)]}) as probe:
+                report = navigation.scale_clpi_cpi_map_to_stream(
+                    recorded, recorded, index, tools={"ffprobe": "ffprobe"},
+                )
+            probe.assert_called_once()
+            self.assertEqual(report["indexed_pids"], [0x1011])
+            self.assertEqual(report["absent_pids"], [0x1B00])
+            self.assertEqual([m["pid"] for m in navigation.parse_clpi_cpi_entries(index.read_bytes())], [0x1011])
+
+    def test_in_place_seek_index_can_use_fewer_real_keyframes(self):
+        original = self._multi_stream_clpi()
+        points = [(377820000 + i * 90090, i * 24 + 4) for i in range(27)]
+        indexed = navigation.rebuild_clpi_seek_maps(
+            original, {0x1011: points}, preserve_size=True, allow_spacing=True,
+        )
+        self.assertEqual(len(indexed), len(original))
+        entry, = navigation.parse_clpi_cpi_entries(indexed)
+        kept = [(pts, spn) for pts, spn, _ in navigation.iter_clpi_seek_points(entry)]
+        eligible = [(pts & ~511, spn) for pts, spn in points]
+        self.assertLess(len(kept), len(eligible))
+        self.assertEqual((kept[0], kept[-1]), (eligible[0], eligible[-1]))
+        self.assertTrue(set(kept) <= set(eligible))
+        self.assertLessEqual(max(b[0] - a[0] for a, b in zip(kept, kept[1:])), 270_000)
+
+    def test_small_existing_index_keeps_original_seek_spacing(self):
+        source = [(1048560 + i * 90090, 4 + i * 500) for i in range(31)]
+        original = navigation.rebuild_clpi_seek_maps(self._multi_stream_clpi(), {0x1011: source[::5]})
+        output = [(pts, spn + i * 17) for i, (pts, spn) in enumerate(source)]
+        rebuilt = navigation.rebuild_clpi_seek_maps(
+            original, {0x1011: output}, preserve_size=True, allow_spacing=True,
+        )
+        entry, = navigation.parse_clpi_cpi_entries(rebuilt)
+        self.assertEqual(
+            [(pts, spn) for pts, spn, _ in navigation.iter_clpi_seek_points(entry)],
+            [(pts & ~511, spn) for pts, spn in output[::5]],
+        )
+
+    @staticmethod
+    def _multi_stream_clpi():
+        program = bytearray(clpi()[32:])
+        program[12] = 2
+        program.extend(b"\x1b\x00" + program[16:])
+        navigation.write_be32(program, 0, len(program) - 4)
+        cpi_start = 64 + len(program)
+        cpi = bytearray(bytes.fromhex(
+            "0000000000010002"
+            "10110004000400020000001a"
+            "1b000004000400020000002e"
+            "0000000c000002d0000000040000000400000014"
+            "0000000c000002d0000000080000000800000028"
+        ))
+        cpi.extend(bytes(32))
+        navigation.write_be32(cpi, 0, len(cpi) - 4)
+        original = bytearray(clpi()[:32]).ljust(64, b"\x00") + program + cpi + bytes(4)
+        for offset, value in ((12, 64), (16, cpi_start), (20, cpi_start + len(cpi))):
+            navigation.write_be32(original, offset, value)
+        return bytes(original)
+
     def test_encoder_preserves_measured_colour(self):
         video = {"fps": 24, "target_hevc": {"target_bps": 1000000}, "color_primaries": "bt709",
                  "color_transfer": "bt709", "color_space": "bt709", "color_range": "tv"}

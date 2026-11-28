@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import re
 import shutil
 import tempfile
@@ -21,6 +22,7 @@ from .config import (
 )
 from .muxing import write_tsmuxer_meta
 from .scan import inspect_clip
+from .seek_packets import M2TS_READ_SIZE, probe_m2ts_seek_maps
 from .tools import ToolError, require_tool, run_cmd
 from .video_navigation import clpi_video_entries, mpls_video_entries, probe_video, reconcile_clpi, reconcile_mpls
 
@@ -346,8 +348,12 @@ def parse_clpi_cpi_entries(data: bytes | bytearray) -> list[dict[str, Any]]:
     offsets = clpi_offsets(data)
     cpi = offsets["cpi"]
     clip_mark = offsets["clip_mark"]
-    if not (0 <= cpi + 8 <= clip_mark <= len(data)):
+    if not (28 <= cpi <= clip_mark - 4 and clip_mark <= len(data)):
         raise ToolError("Invalid CLPI CPI offsets")
+    if read_be32(data, cpi) == 0:
+        return []
+    if cpi + 8 > clip_mark:
+        raise ToolError("Truncated CLPI CPI header")
     ep_map = cpi + 6
     if ep_map + 2 > clip_mark:
         return []
@@ -600,7 +606,7 @@ def scale_clpi_cpi_map_to_stream(
     old_num_source_packets = read_be32(data, CLPI_SOURCE_PACKET_OFFSET)
     ratio = output_packets / source_packets
     entries = parse_clpi_cpi_entries(data)
-    if tools and len(entries) == 1 and entries[0]["fine"]:
+    if tools and entries and entries[0]["fine"]:
         refresh = refresh_clpi_cpi_from_m2ts(output_clip, output_clpi, tools, seek_cache=seek_cache)
         return {
             **refresh,
@@ -743,27 +749,20 @@ def packet_seek_points(lines: list[str]) -> list[tuple[int, int]]:
     return [(int(found[1]), int(found[2]) // 192) for line in lines if (found := packet.search(line))]
 
 
-def rebuild_clpi_seek_index(
-    data: bytes, points: list[tuple[int, int]], *, preserve_size: bool = False,
-) -> bytes:
-    """Build a single-video CPI from the existing stream's PTS and packet positions."""
-    offsets = clpi_offsets(data)
-    start, end = offsets["cpi"], offsets["clip_mark"]
-    entries = parse_clpi_cpi_entries(data)
-    if len(entries) != 1 or not points or len(points) >= 1 << 18:
-        raise ToolError("Seek-index rebuild requires one indexed video stream and a valid keyframe list")
+def _encode_seek_map(
+    entry: dict[str, Any], points: list[tuple[int, int]], offset: int,
+) -> tuple[bytes, bytes]:
+    if not points or len(points) >= 1 << 18:
+        raise ToolError("Seek-index rebuild requires a valid keyframe list")
     if points[0][0] < 0 or points[-1][0] >= 1 << 33 or points[0][1] < 0 or points[-1][1] >= 1 << 32:
         raise ToolError("Seek-index keyframe timing or packet position is out of range")
-    if any(t1 >= t2 or s1 >= s2 for (t1, s1), (t2, s2) in zip(points, points[1:])):
+    if any(t1 // 512 >= t2 // 512 or s1 >= s2 for (t1, s1), (t2, s2) in zip(points, points[1:])):
         raise ToolError("Seek-index rebuild requires increasing presentation times and packet positions")
 
     coarse = bytearray()
     fine = bytearray()
     previous = None
-    entry = entries[0]
-    angle_times = {
-        pts for pts, _, fine in iter_clpi_seek_points(entry) if fine["angle_change"]
-    }
+    angle_times = {pts for pts, _, old in iter_clpi_seek_points(entry) if old["angle_change"]}
     if angle_times.difference(pts & ~511 for pts, _ in points):
         raise ToolError("Output video no longer has keyframes at the original angle switch times")
     for index, (pts, spn) in enumerate(points):
@@ -778,14 +777,82 @@ def rebuild_clpi_seek_index(
     coarse_count = len(coarse) // 8
     if coarse_count >= 1 << 16:
         raise ToolError("Seek-index rebuild has too many coarse entries")
-    # The stream map begins fourteen bytes after the CPI map's base at start + 6.
-    stream = entry["pid"].to_bytes(2, "big")
     fields = entry["type"] << 34 | coarse_count << 18 | len(points)
-    stream += fields.to_bytes(6, "big") + (14).to_bytes(4, "big")
-    index_block = bytearray(data[start : start + 8]) + stream
-    index_block.extend((4 + len(coarse)).to_bytes(4, "big"))
-    index_block.extend(coarse)
-    index_block.extend(fine)
+    header = entry["pid"].to_bytes(2, "big") + fields.to_bytes(6, "big") + offset.to_bytes(4, "big")
+    return header, (4 + len(coarse)).to_bytes(4, "big") + coarse + fine
+
+
+def _space_seek_points(
+    entry: dict[str, Any], points: list[tuple[int, int]], *, use_original_spacing: bool,
+) -> list[tuple[int, int]]:
+    """Limit spacing to three seconds or the measured source spacing."""
+    times = [pts for pts, _ in points]
+    old_points = list(iter_clpi_seek_points(entry))
+    max_gap = max(270_000, max((b - a for a, b in zip(times, times[1:])), default=0))
+    if use_original_spacing:
+        # Original CPI timestamps were rounded down in units of 512 ticks.
+        max_gap = max(max_gap, max((b[0] - a[0] + 511 for a, b in zip(old_points, old_points[1:])), default=0))
+    angle_times = {pts for pts, _, old in old_points if old["angle_change"]}
+    boundaries = [i for i, pts in enumerate(times) if i and (pts & ~511) in angle_times]
+    if not boundaries and len(entry["fine"]) == 1 and times[-1] - times[0] <= 270_000:
+        return points[:1]
+    if not boundaries or boundaries[-1] != len(points) - 1:
+        boundaries.append(len(points) - 1)
+    selected = [points[0]]
+    index = 0
+    for boundary in boundaries:
+        while index < boundary:
+            index = bisect_right(times, times[index] + max_gap, index + 1, boundary + 1) - 1
+            selected.append(points[index])
+    return selected
+
+
+def rebuild_clpi_seek_maps(
+    data: bytes,
+    maps: dict[int, list[tuple[int, int]]],
+    *,
+    preserve_size: bool = False,
+    allow_spacing: bool = False,
+) -> bytes:
+    """Rebuild each recorded video PID's CPI table in its existing stream order."""
+    offsets = clpi_offsets(data)
+    start, end = offsets["cpi"], offsets["clip_mark"]
+    entries = parse_clpi_cpi_entries(data)
+    pids = {entry["pid"] for entry in entries}
+    if not entries or len(entries) != data[start + 7] or len(pids) != len(entries):
+        raise ToolError("No complete CLPI seek-map directory")
+    if entries[0]["pid"] not in maps or not maps.keys() <= pids:
+        raise ToolError("The primary CLPI seek-map PID must be present in the M2TS")
+    removed = [entry for entry in entries if entry["pid"] not in maps]
+    if removed:
+        video_pids = {pid for pid, _, _ in clpi_video_entries(data)}
+        if any(entry["pid"] not in video_pids or any(fine["angle_change"] for fine in entry["fine"])
+               for entry in removed):
+            raise ToolError("Cannot remove an absent CPI map with an unknown stream type or angle switch points")
+    retained = [entry for entry in entries if entry["pid"] in maps]
+
+    def index_block_for(points_by_pid):
+        index_block = bytearray(data[start : start + 7])
+        index_block.append(len(retained))
+        tables = bytearray()
+        for entry in retained:
+            offset = 2 + 12 * len(retained) + len(tables)
+            header, table = _encode_seek_map(entry, points_by_pid[entry["pid"]], offset)
+            index_block.extend(header)
+            tables.extend(table)
+        index_block.extend(tables)
+        return index_block
+
+    index_block = index_block_for(maps)
+    if preserve_size and allow_spacing:
+        for use_original_spacing in (False, True):
+            if len(index_block) <= end - start:
+                break
+            spaced = {
+                entry["pid"]: _space_seek_points(entry, maps[entry["pid"]], use_original_spacing=use_original_spacing)
+                for entry in retained
+            }
+            index_block = index_block_for(spaced)
     if preserve_size:
         padding = end - start - len(index_block)
         if padding < 0:
@@ -798,6 +865,16 @@ def rebuild_clpi_seek_index(
     if offsets["extension_data"]:
         write_be32(result, 24, offsets["extension_data"] + delta)
     return bytes(result)
+
+
+def rebuild_clpi_seek_index(
+    data: bytes, points: list[tuple[int, int]], *, preserve_size: bool = False,
+) -> bytes:
+    """Rebuild a CLPI containing a single indexed video PID."""
+    entries = parse_clpi_cpi_entries(data)
+    if len(entries) != 1:
+        raise ToolError("Seek-index rebuild requires one indexed video stream")
+    return rebuild_clpi_seek_maps(data, {entries[0]["pid"]: points}, preserve_size=preserve_size)
 
 
 def iter_clpi_seek_points(entry: dict[str, Any]):
@@ -826,27 +903,33 @@ def refresh_clpi_cpi_from_m2ts(
         return {**report, "refreshed": False, "missing_clpi": True}
     original = output_clpi.read_bytes()
     entries = parse_clpi_cpi_entries(original)
-    if len(entries) != 1 or not entries[0]["fine"]:
-        raise ToolError(f"Expected one populated seek map in {output_clpi}")
-    pid = entries[0]["pid"]
-    cache_key = (output_clip, pid)
-    points = seek_cache.get(cache_key) if seek_cache is not None else None
-    if points is None:
+    if not entries or not entries[0]["fine"]:
+        raise ToolError(f"Expected a populated primary seek map in {output_clpi}")
+    pids = {entry["pid"] for entry in entries}
+    if seek_cache is not None and all((output_clip, pid) in seek_cache for pid in pids):
+        maps = {pid: seek_cache[output_clip, pid] for pid in pids if seek_cache[output_clip, pid]}
+    elif len(entries) == 1:
+        pid = entries[0]["pid"]
         ffprobe = require_tool(tools, "ffprobe")
         result = run_cmd([
             ffprobe, "-v", "error", "-select_streams", f"i:{pid}", "-show_packets",
             "-show_entries", "packet=pts,pos,flags", "-of", "compact", str(output_clip),
         ], check=True, capture=True, verbose=verbose)
-        points = packet_seek_points((result.stdout or "").splitlines())
-        if seek_cache is not None:
-            seek_cache[cache_key] = points
+        maps = {pid: packet_seek_points((result.stdout or "").splitlines())}
+    else:
+        with output_clip.open("rb") as handle:
+            maps = probe_m2ts_seek_maps(iter(lambda: handle.read(M2TS_READ_SIZE), b""), pids, tools)
+
     packets, remainder = divmod(output_clip.stat().st_size, 192)
-    if remainder or not points or points[-1][1] >= packets:
+    if remainder or any(not points or points[-1][1] >= packets for points in maps.values()):
         raise ToolError(f"No valid M2TS keyframe index for {output_clip}")
-    replacement = bytearray(rebuild_clpi_seek_index(original, points))
+    replacement = bytearray(rebuild_clpi_seek_maps(original, maps))
     write_be32(replacement, CLPI_SOURCE_PACKET_OFFSET, packets)
     output_clpi.write_bytes(replacement)
-    return {**report, "refreshed": True, "keyframes": len(points),
+    if seek_cache is not None:
+        seek_cache.update({(output_clip, pid): maps.get(pid, []) for pid in pids})
+    return {**report, "refreshed": True, "keyframes": sum(map(len, maps.values())),
+            "indexed_pids": sorted(maps), "absent_pids": sorted(pids.difference(maps)),
             "previous_size": len(original), "new_size": len(replacement)}
 
 
