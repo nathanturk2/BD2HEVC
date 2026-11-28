@@ -32,6 +32,43 @@ class VideoNavigationTests(unittest.TestCase):
             self.assertEqual((root / "BDMV/CLIPINF/00001.clpi").read_bytes(),
                              (root / "BDMV/BACKUP/CLIPINF/00001.clpi").read_bytes())
 
+    def test_converted_clip_index_uses_output_pts_and_packet_positions(self):
+        # A one-entry source CPI indexed at packets 4 and 20 becomes invalid
+        # when a variable-bitrate encode places the second keyframe at 72.
+        program = clpi()[32:]
+        cpi_start = 64 + len(program)
+        cpi = bytes.fromhex("000000240001000110110004000400020000000e"
+                            "0000000c000002d0000000040000000400000014")
+        original = bytearray(clpi()[:32]).ljust(64, b"\x00") + program + cpi + bytes(4)
+        for offset, value in ((12, 64), (16, cpi_start), (20, cpi_start + len(cpi))):
+            navigation.write_be32(original, offset, value)
+        points = [(377820000, 6), (377910090, 72)]
+        output_packets = "\n".join(f"packet|pts={pts}|pos={spn * 192}|flags=K__" for pts, spn in points)
+        with tempfile.TemporaryDirectory() as directory:
+            source, target = Path(directory) / "source", Path(directory) / "target"
+            for root, folders in ((source, ("BDMV",)), (target, ("BDMV", "BDMV/BACKUP"))):
+                for folder in folders:
+                    (root / folder / "CLIPINF").mkdir(parents=True)
+                    (root / folder / "CLIPINF/00001.clpi").write_bytes(original)
+                (root / "BDMV/STREAM").mkdir()
+                (root / "BDMV/STREAM/00001.m2ts").write_bytes(bytes(192 * 100))
+            with mock.patch.object(navigation, "probe_video", return_value={}), mock.patch.object(
+                navigation, "run_cmd", return_value=subprocess.CompletedProcess([], 0, output_packets, "")
+            ) as probe:
+                report = navigation.patch_navigation_for_hevc(
+                    target, ["00001.m2ts"], source_root=source, tools={"ffprobe": "ffprobe"}
+                )
+            self.assertEqual(probe.call_count, 1)
+            self.assertEqual(report["rebuilt_seek_index_count"], 2)
+            for folder in ("BDMV", "BDMV/BACKUP"):
+                indexed = (target / folder / "CLIPINF/00001.clpi").read_bytes()
+                self.assertEqual(navigation.read_be32(indexed, navigation.CLPI_SOURCE_PACKET_OFFSET), 100)
+                seek_map, = navigation.parse_clpi_cpi_entries(indexed)
+                self.assertEqual(
+                    [(pts, spn) for pts, spn, _ in navigation.iter_clpi_seek_points(seek_map)],
+                    [(pts & ~511, spn) for pts, spn in points],
+                )
+
     def test_encoder_preserves_measured_colour(self):
         video = {"fps": 24, "target_hevc": {"target_bps": 1000000}, "color_primaries": "bt709",
                  "color_transfer": "bt709", "color_space": "bt709", "color_range": "tv"}

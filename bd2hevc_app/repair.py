@@ -64,7 +64,7 @@ def remux_replacement_clip(
         if not validation.get("ok"):
             raise ToolError("Repaired clip failed validation; original clip has been preserved")
         temp_clpi = output_clpi.with_name(output_clpi.name + ".repair.tmp")
-        clpi_report = restore_source_clpi(source_clip, temp_clpi, output_clip=temp_output)
+        clpi_report = restore_source_clpi(source_clip, temp_clpi, output_clip=temp_output, tools=tools)
         replace_report = publish_repair(temp_output, temp_clpi, output_clip, output_clpi)
     finally:
         if replace_report and temp_output.exists():
@@ -140,7 +140,7 @@ def reencode_replacement_clip(
         if not validation.get("ok"):
             raise ToolError("Repaired clip failed validation; original clip has been preserved")
         temp_clpi = output_clpi.with_name(output_clpi.name + ".repair.tmp")
-        clpi_report = restore_source_clpi(source_clip, temp_clpi, output_clip=temp_output)
+        clpi_report = restore_source_clpi(source_clip, temp_clpi, output_clip=temp_output, tools=tools)
         replace_report = publish_repair(temp_output, temp_clpi, output_clip, output_clpi)
     finally:
         temp_video.unlink(missing_ok=True)

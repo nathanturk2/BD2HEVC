@@ -150,6 +150,25 @@ def validate_clip(
                     "tolerance_seconds": 0.05,
                 }
             )
+        if audio_mode == "compact-stereo" and src_start is not None and out_start is not None:
+            offsets = []
+            for index, (src_stream, out_stream) in enumerate(zip(src_audio, out_audio), start=1):
+                src_audio_start = safe_float(src_stream.get("start_time_seconds"))
+                out_audio_start = safe_float(out_stream.get("start_time_seconds"))
+                if src_audio_start is not None and out_audio_start is not None:
+                    offsets.append({
+                        "track": index,
+                        "source_seconds": src_audio_start - src_start,
+                        "output_seconds": out_audio_start - out_start,
+                    })
+            if offsets:
+                tolerance = 0.075
+                result["checks"].append({
+                    "name": "compact_audio_start_offsets_match_source",
+                    "ok": all(abs(p["source_seconds"] - p["output_seconds"]) <= tolerance for p in offsets),
+                    "tracks": offsets,
+                    "tolerance_seconds": tolerance,
+                })
         src_duration = safe_float(expected_duration if expected_duration is not None else src.get("duration"))
         out_duration = safe_float(out.get("duration"))
         if src_duration is not None and out_duration is not None and src_duration > SECONDS_REENCODE_THRESHOLD:

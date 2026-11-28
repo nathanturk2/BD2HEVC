@@ -342,16 +342,17 @@ def job_runtime_status(job: dict[str, Any]) -> str:
         return "canceled"
     if exit_code is not None:
         return f"failed ({exit_code})"
-    if pid_is_running(safe_int(job.get("pid"))):
-        status = str(job.get("status") or "running")
-        if status == "queued":
-            blockers = older_active_jobs(Path(str(job.get("job_file", ""))), job) if job.get("job_file") else []
+    status = str(job.get("status") or "")
+    if not status:
+        return "running" if pid_is_running(safe_int(job.get("pid"))) else "unknown"
+    if status == "queued":
+        log_path = Path(str(job.get("log") or ""))
+        # A queued job can be promoted by this fallback only if it has a start marker.
+        if log_path.is_file() and " started at " in read_text_flexible(log_path) and pid_is_running(safe_int(job.get("pid"))):
+            blockers = older_active_jobs(Path(str(job["job_file"])), job) if job.get("job_file") else []
             if not blockers:
-                log_path = Path(str(job.get("log", "")))
-                if log_path.exists() and " started at " in read_text_flexible(log_path):
-                    return "running"
-        return status
-    return str(job.get("status") or "unknown")
+                return "running"
+    return status
 
 
 def job_reserves_output(job: dict[str, Any]) -> bool:
@@ -428,6 +429,7 @@ def auto_command_for_job(args: argparse.Namespace, output: Path, report_path: Pa
             argv.append("--" + flag.replace("_", "-"))
     append_option(argv, "--hevc-bit-depth", getattr(args, "hevc_bit_depth", 8), 8)
     append_option(argv, "--encoder", selected_hevc_encoder(args), "hevc_nvenc")
+    append_option(argv, "--hardware-decode", getattr(args, "hardware_decode", None) or "auto")
     append_option(argv, "--encode-ahead-depth", getattr(args, "encode_ahead_depth", 3), 3)
     if getattr(args, "bitrate_preset_file", None):
         argv.extend(["--bitrate-preset-file", str(Path(args.bitrate_preset_file).resolve())])

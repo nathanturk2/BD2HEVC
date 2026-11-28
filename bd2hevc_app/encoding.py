@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,34 @@ from .config import (
     DEFAULT_STEREO_AUDIO_BITRATE,
 )
 from .tools import ToolError, require_tool, run_cmd
+
+
+VC1_CUVID_INPUT = ("-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-c:v:0", "vc1_cuvid")
+
+
+def vc1_decode_signatures(ffmpeg: str, source: Path, *, hardware: bool) -> list[tuple[str, str, str]]:
+    decoder = VC1_CUVID_INPUT if hardware else ()
+    pixel_filter = "hwdownload,format=nv12" if hardware else "format=nv12"
+    result = run_cmd([
+        ffmpeg, "-hide_banner", "-v", "error", "-xerror",
+        *decoder, "-i", str(source),
+        "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", pixel_filter,
+        "-frames:v", "192", "-fps_mode", "passthrough",
+        "-c:v", "rawvideo", "-threads:v", "1", "-enc_time_base", "1:90000", "-f", "framemd5", "-",
+    ], check=False, timeout_seconds=30)
+    if result.returncode != 0:
+        return []
+    # Compare presentation timestamps and pixel payloads. FFmpeg can round
+    # the nominal frame duration by one timebase tick between decoders.
+    signatures = []
+    for line in (result.stdout or "").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        fields = [field.strip() for field in line.split(",")]
+        if len(fields) != 6:
+            return []
+        signatures.append((fields[2], fields[4], fields[5]))
+    return signatures
 
 
 def compact_audio_channels(audio: dict[str, Any]) -> int:
@@ -120,6 +149,7 @@ def transcode_compact_audio_tracks(
                 "channels": channels,
                 "bitrate": bitrate,
                 "source_index": audio.get("index"),
+                "start_time_seconds": audio.get("start_time_seconds"),
             }
         )
     if not dry_run:
@@ -140,6 +170,7 @@ def encode_to_hevc_m2ts(
     scale_uhd: bool = False,
     hevc_bit_depth: int = 8,
     encoder: str = "hevc_nvenc",
+    hardware_decode: str = "cpu",
     audio_mode: str = DEFAULT_AUDIO_MODE,
     stereo_audio_bitrate: int = DEFAULT_STEREO_AUDIO_BITRATE,
     mono_audio_bitrate: int = DEFAULT_MONO_AUDIO_BITRATE,
@@ -182,6 +213,7 @@ def encode_to_hevc_m2ts(
     ]
     if sample_start > 0:
         cmd.extend(["-ss", str(sample_start)])
+    input_index = len(cmd)
     cmd.extend(["-i", str(input_path)])
     if sample_seconds:
         cmd.extend(["-t", str(sample_seconds)])
@@ -224,6 +256,17 @@ def encode_to_hevc_m2ts(
         value = video.get(field)
         if value and value not in ("unknown", "unspecified", "reserved"):
             colour_parameters.append(f"{parameter}={value}")
+    use_cuvid = (
+        hardware_decode == "auto"
+        and os.name == "nt"
+        and encoder == "hevc_nvenc"
+        and hevc_bit_depth == 8
+        and not filters
+        and sample_start == 0
+        and video.get("codec_name") == "vc1"
+        and video.get("field_order") == "progressive"
+        and video.get("pix_fmt") == "yuv420p"
+    )
     if colour_parameters:
         # FFmpeg can replace codec-context colour options with frame properties
         # from the filter graph. Set both so the SPS retains the measured values.
@@ -420,5 +463,18 @@ def encode_to_hevc_m2ts(
     if dry_run:
         return cmd
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if use_cuvid:
+        hardware_sample = vc1_decode_signatures(ffmpeg, input_path, hardware=True)
+        if hardware_sample and hardware_sample == vc1_decode_signatures(ffmpeg, input_path, hardware=False):
+            hardware_cmd = cmd.copy()
+            hardware_cmd[hardware_cmd.index("-pix_fmt") + 1] = "cuda"
+            hardware_cmd[input_index:input_index] = ["-xerror", "-abort_on", "empty_output", *VC1_CUVID_INPUT]
+            print(f"Decoding {input_path.name} with NVIDIA CUVID (VC-1 picture and timestamp check passed)", flush=True)
+            result = run_cmd(hardware_cmd, check=False, capture=False, verbose=verbose)
+            if result.returncode == 0:
+                return hardware_cmd
+            print(f"NVIDIA CUVID failed ({result.returncode}) for {input_path.name}. Retrying with CPU decoding.", flush=True)
+        else:
+            print(f"NVIDIA CUVID could not match the CPU sample for {input_path.name}. Using CPU decoding.", flush=True)
     run_cmd(cmd, check=True, capture=False, verbose=verbose)
     return cmd

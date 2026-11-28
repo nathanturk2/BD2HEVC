@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
 import json
@@ -578,6 +579,7 @@ def scale_clpi_cpi_map_to_stream(
     *,
     tools: dict[str, Any] | None = None,
     prefer_actual_keyframe_spns: bool = False,
+    seek_cache: dict[tuple[Path, int], list[tuple[int, int]]] | None = None,
 ) -> dict[str, Any]:
     if not output_clpi.exists():
         return {"clpi": str(output_clpi), "scaled": False, "missing_clpi": True}
@@ -598,6 +600,14 @@ def scale_clpi_cpi_map_to_stream(
     old_num_source_packets = read_be32(data, CLPI_SOURCE_PACKET_OFFSET)
     ratio = output_packets / source_packets
     entries = parse_clpi_cpi_entries(data)
+    if tools and len(entries) == 1 and entries[0]["fine"]:
+        refresh = refresh_clpi_cpi_from_m2ts(output_clip, output_clpi, tools, seek_cache=seek_cache)
+        return {
+            **refresh,
+            "scaled": False,
+            "source_packets": source_packets,
+            "output_packets": output_packets,
+        }
     keyframe_report = None
     keyframes: list[dict[str, Any]] = []
     if prefer_actual_keyframe_spns and tools:
@@ -728,26 +738,116 @@ def generate_clpi_for_m2ts(output_clip: Path, tools: dict[str, Any], *, verbose:
         }
 
 
-def refresh_clpi_cpi_from_m2ts(output_clip: Path, output_clpi: Path, tools: dict[str, Any], *, verbose: bool = False) -> dict[str, Any]:
-    if not output_clip.exists():
-        return {"clip": str(output_clip), "clpi": str(output_clpi), "refreshed": False, "missing_clip": True}
-    if not output_clpi.exists():
-        return {"clip": str(output_clip), "clpi": str(output_clpi), "refreshed": False, "missing_clpi": True}
-    generated = generate_clpi_for_m2ts(output_clip, tools, verbose=verbose)
-    with tempfile.NamedTemporaryFile(prefix=f"{output_clip.stem}_generated_", suffix=".clpi", delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-        tmp.write(generated["generated_clpi_bytes"])
-    try:
-        splice = splice_clpi_cpi_block(output_clpi, tmp_path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
-    return {
-        "clip": str(output_clip),
-        "clpi": str(output_clpi),
-        "refreshed": bool(splice.get("spliced")) or splice.get("reason") == "cpi already current",
-        "generated_size": generated.get("generated_size"),
-        "splice": splice,
+def packet_seek_points(lines: list[str]) -> list[tuple[int, int]]:
+    packet = re.compile(r"(?:^|\|)pts=(\d+)\|pos=(\d+)\|flags=K")
+    return [(int(found[1]), int(found[2]) // 192) for line in lines if (found := packet.search(line))]
+
+
+def rebuild_clpi_seek_index(
+    data: bytes, points: list[tuple[int, int]], *, preserve_size: bool = False,
+) -> bytes:
+    """Build a single-video CPI from the existing stream's PTS and packet positions."""
+    offsets = clpi_offsets(data)
+    start, end = offsets["cpi"], offsets["clip_mark"]
+    entries = parse_clpi_cpi_entries(data)
+    if len(entries) != 1 or not points or len(points) >= 1 << 18:
+        raise ToolError("Seek-index rebuild requires one indexed video stream and a valid keyframe list")
+    if points[0][0] < 0 or points[-1][0] >= 1 << 33 or points[0][1] < 0 or points[-1][1] >= 1 << 32:
+        raise ToolError("Seek-index keyframe timing or packet position is out of range")
+    if any(t1 >= t2 or s1 >= s2 for (t1, s1), (t2, s2) in zip(points, points[1:])):
+        raise ToolError("Seek-index rebuild requires increasing presentation times and packet positions")
+
+    coarse = bytearray()
+    fine = bytearray()
+    previous = None
+    entry = entries[0]
+    angle_times = {
+        pts for pts, _, fine in iter_clpi_seek_points(entry) if fine["angle_change"]
     }
+    if angle_times.difference(pts & ~511 for pts, _ in points):
+        raise ToolError("Output video no longer has keyframes at the original angle switch times")
+    for index, (pts, spn) in enumerate(points):
+        group = ((pts >> 19) & ~1, spn >> 17)
+        if group != previous:
+            coarse.extend(((index << 14) | group[0]).to_bytes(4, "big"))
+            coarse.extend(spn.to_bytes(4, "big"))
+            previous = group
+        flags = (1 << 31) if (pts & ~511) in angle_times else 0
+        fine.extend((flags | ((pts >> 9) & 0x7FF) << 17 | (spn & CLPI_FINE_SPN_MASK)).to_bytes(4, "big"))
+
+    coarse_count = len(coarse) // 8
+    if coarse_count >= 1 << 16:
+        raise ToolError("Seek-index rebuild has too many coarse entries")
+    # The stream map begins fourteen bytes after the CPI map's base at start + 6.
+    stream = entry["pid"].to_bytes(2, "big")
+    fields = entry["type"] << 34 | coarse_count << 18 | len(points)
+    stream += fields.to_bytes(6, "big") + (14).to_bytes(4, "big")
+    index_block = bytearray(data[start : start + 8]) + stream
+    index_block.extend((4 + len(coarse)).to_bytes(4, "big"))
+    index_block.extend(coarse)
+    index_block.extend(fine)
+    if preserve_size:
+        padding = end - start - len(index_block)
+        if padding < 0:
+            raise ToolError("Corrected seek index does not fit the existing CLPI file")
+        index_block.extend(b"\x00" * padding)
+    write_be32(index_block, 0, len(index_block) - 4)
+    result = bytearray(data[:start]) + index_block + data[end:]
+    delta = len(index_block) - (end - start)
+    write_be32(result, 20, end + delta)
+    if offsets["extension_data"]:
+        write_be32(result, 24, offsets["extension_data"] + delta)
+    return bytes(result)
+
+
+def iter_clpi_seek_points(entry: dict[str, Any]):
+    coarse = entry["coarse"]
+    fine = entry["fine"]
+    for index, base in enumerate(coarse):
+        stop = coarse[index + 1]["ref"] if index + 1 < len(coarse) else len(fine)
+        pts_base = (base["pts"] & ~1) << 19
+        spn_base = base["spn"] & ~CLPI_FINE_SPN_MASK
+        for point in fine[base["ref"]:stop]:
+            yield pts_base | (point["pts"] << 9), spn_base | point["spn"], point
+
+
+def refresh_clpi_cpi_from_m2ts(
+    output_clip: Path,
+    output_clpi: Path,
+    tools: dict[str, Any],
+    *,
+    verbose: bool = False,
+    seek_cache: dict[tuple[Path, int], list[tuple[int, int]]] | None = None,
+) -> dict[str, Any]:
+    report = {"clip": str(output_clip), "clpi": str(output_clpi)}
+    if not output_clip.exists():
+        return {**report, "refreshed": False, "missing_clip": True}
+    if not output_clpi.exists():
+        return {**report, "refreshed": False, "missing_clpi": True}
+    original = output_clpi.read_bytes()
+    entries = parse_clpi_cpi_entries(original)
+    if len(entries) != 1 or not entries[0]["fine"]:
+        raise ToolError(f"Expected one populated seek map in {output_clpi}")
+    pid = entries[0]["pid"]
+    cache_key = (output_clip, pid)
+    points = seek_cache.get(cache_key) if seek_cache is not None else None
+    if points is None:
+        ffprobe = require_tool(tools, "ffprobe")
+        result = run_cmd([
+            ffprobe, "-v", "error", "-select_streams", f"i:{pid}", "-show_packets",
+            "-show_entries", "packet=pts,pos,flags", "-of", "compact", str(output_clip),
+        ], check=True, capture=True, verbose=verbose)
+        points = packet_seek_points((result.stdout or "").splitlines())
+        if seek_cache is not None:
+            seek_cache[cache_key] = points
+    packets, remainder = divmod(output_clip.stat().st_size, 192)
+    if remainder or not points or points[-1][1] >= packets:
+        raise ToolError(f"No valid M2TS keyframe index for {output_clip}")
+    replacement = bytearray(rebuild_clpi_seek_index(original, points))
+    write_be32(replacement, CLPI_SOURCE_PACKET_OFFSET, packets)
+    output_clpi.write_bytes(replacement)
+    return {**report, "refreshed": True, "keyframes": len(points),
+            "previous_size": len(original), "new_size": len(replacement)}
 
 
 def patch_mpls_audio_descriptors(data: bytearray, start: int, end: int) -> int:
@@ -855,6 +955,7 @@ def patch_navigation_for_hevc(
         "mpls": [],
         "actual_keyframe_spn_candidates": actual_spn_candidates,
     }
+    seek_cache: dict[tuple[Path, int], list[tuple[int, int]]] = {}
     for rel in (Path("CLIPINF"), Path("BACKUP") / "CLIPINF"):
         folder = bdmv / rel
         for clip_id in sorted(patched_clip_ids):
@@ -869,6 +970,7 @@ def patch_navigation_for_hevc(
                     patch_version_headers=patch_version_headers,
                     tools=tools,
                     prefer_actual_keyframe_spns=clip_id in actual_spn_candidates,
+                    seek_cache=seek_cache,
                     patch_video_to_hevc=clip_id in clip_ids,
                     compact_audio=clip_id in compact_audio_ids,
                     video_descriptors=measured.get(clip_id) if measured is not None else None,
@@ -881,10 +983,12 @@ def patch_navigation_for_hevc(
                     patch_version_headers=patch_version_headers,
                     video_descriptors=measured.get(clip_id) if measured is not None else None,
                 )
-            if refresh_cpi and tools and clpi_path.exists():
+            if refresh_cpi and tools and not (item.get("cpi_scale") or {}).get("refreshed") and clpi_path.exists():
                 stream_path = bdmv / "STREAM" / f"{clip_id}.m2ts"
                 try:
-                    item["cpi_refresh"] = refresh_clpi_cpi_from_m2ts(stream_path, clpi_path, tools, verbose=verbose)
+                    item["cpi_refresh"] = refresh_clpi_cpi_from_m2ts(
+                        stream_path, clpi_path, tools, verbose=verbose, seek_cache=seek_cache,
+                    )
                 except Exception as exc:
                     item["cpi_refresh"] = {"refreshed": False, "error": str(exc)}
             report["clpi"].append(item)
@@ -904,6 +1008,10 @@ def patch_navigation_for_hevc(
                 report["mpls"].append(result)
     report["patched_clpi_count"] = sum(1 for item in report["clpi"] if item.get("patched") or (item.get("patch") or {}).get("patched"))
     report["scaled_clpi_cpi_count"] = sum(1 for item in report["clpi"] if ((item.get("cpi_scale") or {}).get("scaled")))
+    report["rebuilt_seek_index_count"] = sum(
+        1 for item in report["clpi"]
+        if (item.get("cpi_scale") or {}).get("refreshed") or (item.get("cpi_refresh") or {}).get("refreshed")
+    )
     report["patched_mpls_count"] = sum(1 for item in report["mpls"] if item.get("patched"))
     report["primary_video_descriptor_patches"] = (
         sum(int(item.get("primary_video_patches") or (item.get("patch") or {}).get("primary_video_patches") or 0) for item in report["clpi"])
@@ -930,6 +1038,8 @@ def restore_source_clpi(
     patch_video_to_hevc: bool = True,
     compact_audio: bool = False,
     video_descriptors: dict[int, dict] | None = None,
+    seek_cache: dict[tuple[Path, int], list[tuple[int, int]]] | None = None,
+    update_seek_index: bool = True,
 ) -> dict[str, Any]:
     source_clpi = source_clpi_for_stream(source_clip)
     if not source_clpi.exists():
@@ -946,7 +1056,7 @@ def restore_source_clpi(
         video_descriptors=video_descriptors,
     )
     cpi_scale = None
-    if output_clip:
+    if output_clip and update_seek_index:
         try:
             cpi_scale = scale_clpi_cpi_map_to_stream(
                 source_clip,
@@ -954,8 +1064,11 @@ def restore_source_clpi(
                 output_clpi,
                 tools=tools,
                 prefer_actual_keyframe_spns=prefer_actual_keyframe_spns,
+                seek_cache=seek_cache,
             )
         except Exception as exc:
+            if tools:
+                raise
             cpi_scale = {"scaled": False, "error": str(exc)}
     return {
         "source_clpi": str(source_clpi),

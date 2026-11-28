@@ -300,6 +300,13 @@ The final converted disc is written to the output folder or ISO shown by
 
 ## Quality And Audio Recipes
 
+Hardware decode defaults to Auto. For eligible progressive 8-bit VC-1 clips
+on Windows, BD2HEVC compares the first 192 frames and their timestamps
+between NVIDIA CUVID and CPU decode before piping CUDA frames to NVENC.
+A failed comparison or hardware encode falls back to CPU decoding. Filtered
+or seeked clips always use the CPU decoder. To disable the check and decode
+on the CPU, choose CPU in the Convert tab or pass `--hardware-decode cpu`.
+
 Use compact CQ for episode-heavy discs or very large movie discs:
 
 ```bash

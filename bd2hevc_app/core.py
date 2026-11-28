@@ -1173,6 +1173,7 @@ def _convert_movie_only_in_place(args: argparse.Namespace, tools: dict[str, Any]
         scale_uhd=args.uhd_scale,
         hevc_bit_depth=args.hevc_bit_depth,
         encoder=selected_hevc_encoder(args),
+        hardware_decode=getattr(args, "hardware_decode", None) or "auto",
         deinterlace_filter=getattr(args, "deinterlace_filter", "bwdif"),
         dry_run=args.dry_run,
         verbose=args.verbose,
@@ -1303,6 +1304,10 @@ def encode_clone_clip_context(ctx: dict[str, Any], tools: dict[str, Any], args: 
             video_only=True,
             hevc_bit_depth=args.hevc_bit_depth,
             encoder=selected_hevc_encoder(args),
+            # Older queued commands have a progress plan and omitted this setting.
+            hardware_decode=getattr(args, "hardware_decode", None) or (
+                "cpu" if getattr(args, "progress_plan", None) else "auto"
+            ),
             deinterlace_filter=getattr(args, "deinterlace_filter", "bwdif"),
             dry_run=False,
             verbose=args.verbose,
@@ -1360,6 +1365,7 @@ def mux_validate_clone_clip_context(ctx: dict[str, Any], tools: dict[str, Any], 
         patch_version_headers=patch_version_headers_from_args(args),
         tools=tools,
         compact_audio=compact_audio,
+        update_seek_index=not getattr(args, "patch_navigation", False),
     )
     if clpi_report.get("restored") and ctx["output_clpi"].exists():
         ctx["backup_clpi"].parent.mkdir(parents=True, exist_ok=True)
@@ -1567,6 +1573,7 @@ def remux_compact_audio_copy_context(ctx: dict[str, Any], tools: dict[str, Any],
                 tools=tools,
                 patch_video_to_hevc=False,
                 compact_audio=True,
+                update_seek_index=not getattr(args, "patch_navigation", False),
             )
         if clpi_report.get("restored") and ctx["output_clpi"].exists():
             ctx["backup_clpi"].parent.mkdir(parents=True, exist_ok=True)
@@ -2732,7 +2739,9 @@ def vlc_bluray_uri(root: Path) -> str:
     return "bluray:///" + root.as_posix()
 
 
-def clean_vlc_bluray_command(vlc: str, root: Path, *, region: str | None = None) -> list[str]:
+def clean_vlc_bluray_command(
+    vlc: str, root: Path, *, region: str | None = None, software_decode: bool = False,
+) -> list[str]:
     cmd = [
         vlc,
         "--no-one-instance",
@@ -2743,7 +2752,12 @@ def clean_vlc_bluray_command(vlc: str, root: Path, *, region: str | None = None)
     ]
     if region:
         cmd.append(f"--bluray-region={region.upper()}")
+    if software_decode:
+        cmd.append("--avcodec-hw=none")
     cmd.append(vlc_bluray_uri(root))
+    if software_decode:
+        # Blu-ray demux can recreate the playback decoder after a seek.
+        cmd.append(":avcodec-hw=none")
     return cmd
 
 
@@ -2755,7 +2769,9 @@ def cmd_play(args: argparse.Namespace) -> int:
     if not roots:
         raise ToolError(f"No BDMV folder found at {target}")
     root = roots[0]
-    cmd = clean_vlc_bluray_command(vlc, root, region=args.region)
+    cmd = clean_vlc_bluray_command(
+        vlc, root, region=args.region, software_decode=getattr(args, "software_decode", False),
+    )
     env = refreshed_env()
     if getattr(args, "no_bdj_persistent_storage", False):
         env["LIBBLURAY_PERSISTENT_STORAGE"] = "no"
@@ -3126,6 +3142,10 @@ def add_bitrate_args(parser: argparse.ArgumentParser, *, include_named_preset: b
 
 
 def add_encoder_args(parser: argparse.ArgumentParser, *, include_encode_ahead: bool = False) -> None:
+    parser.add_argument(
+        "--hardware-decode", choices=("auto", "cpu"),
+        help="Auto tries NVIDIA CUVID for eligible progressive 8-bit VC-1 clips after checking a sample against CPU decoding. Use cpu to always decode in software.",
+    )
     parser.add_argument("--encoder", choices=HEVC_ENCODERS, default="hevc_nvenc", help="HEVC encoder to use. Default is hevc_nvenc. Use --encoder libx265, hevc_qsv, or hevc_amf if NVENC is unavailable and your FFmpeg build supports that encoder. Hardware encoders can overlap next-clip encoding with later audio/muxing stages; libx265 stays serial.")
     if include_encode_ahead:
         parser.add_argument("--no-encode-ahead", action="store_true", help="Disable hardware encode-ahead pipelining and run encode/mux serially.")

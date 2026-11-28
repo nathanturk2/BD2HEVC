@@ -7,10 +7,12 @@ BDMV navigation data remain representable.
 
 from __future__ import annotations
 
-import os
+import ctypes
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -177,6 +179,18 @@ def verify_bluray_iso(
     }
 
 
+def _hide_checksum_sidecar(path: Path) -> None:
+    if os.name != "nt":
+        return
+    attributes = path.stat().st_file_attributes
+    attributes = (attributes | stat.FILE_ATTRIBUTE_HIDDEN) & ~stat.FILE_ATTRIBUTE_NORMAL
+    set_attributes = ctypes.WinDLL("kernel32", use_last_error=True).SetFileAttributesW
+    set_attributes.argtypes = (ctypes.c_wchar_p, ctypes.c_uint32)
+    set_attributes.restype = ctypes.c_int
+    if not set_attributes(str(path), attributes):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def author_bluray_iso(
     source: str | Path,
     output: str | Path,
@@ -251,6 +265,10 @@ def author_bluray_iso(
     temporary_manifest = manifest_path.with_name("." + manifest_path.name + ".tmp")
     try:
         temporary_manifest.write_text(json.dumps(verification["payload_manifest"], indent=2), encoding="utf-8")
+        try:
+            _hide_checksum_sidecar(temporary_manifest)
+        except OSError as exc:
+            verification["manifest_warning"] = f"Checksum sidecar could not be hidden: {exc}"
         publish_file(temporary_manifest, manifest_path, force=True)
         verification["manifest_path"] = str(manifest_path)
     except OSError as exc:

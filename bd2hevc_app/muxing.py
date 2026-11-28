@@ -182,6 +182,11 @@ def write_tsmuxer_m2ts_split_meta(
             lang = audio.get("language")
             if lang:
                 options.append(f"lang={lang}")
+            audio_start = safe_float(audio.get("start_time_seconds"))
+            if audio_start is not None and start_time_seconds is not None:
+                delay_ms = round((audio_start - start_time_seconds) * 1000)
+                if delay_ms:
+                    options.append(f"timeshift={delay_ms}ms")
             suffix = ", " + ", ".join(options) if options else ""
             lines.append(f"A_AC3, {quote_meta_path(audio_path)}{suffix}")
     else:

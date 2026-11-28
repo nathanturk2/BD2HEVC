@@ -43,12 +43,12 @@ gui.job_error = lambda job, *_: "Source backup is incomplete; output was not pub
 if BD:
     gui.try_load_job = lambda path: jobs[path].copy()
     gui.job_runtime_status = lambda job: job["status"]
-    gui.job_progress_snapshot = lambda job: {"overall":job["demo_percent"],"video":78.0 if job["status"] == "running" else job["demo_percent"],
+    gui.job_progress_snapshot = lambda job, **_: {"overall":job["demo_percent"],"video":78.0 if job["status"] == "running" else job["demo_percent"],
         "audio":100.0 if job["status"] == "running" else job["demo_percent"],"mux":32.0 if job["status"] == "running" else job["demo_percent"],
         "stage":"encoding pipeline (simulated)","detail":{"encode_file":"00000.m2ts","encode_speed":"illustration"}}
 else:
     gui.try_read_job = lambda path: jobs[path].copy()
-    gui.refresh_job = lambda _, job: job
+    gui.refresh_job = lambda _, job, **__: job
     gui.pipeline_status = lambda job: {"stage":"encoding pipeline (simulated)"}
     gui.pipeline_percent = lambda job, _: job["demo_percent"]
     gui.lane_progress_snapshot = lambda job, _: {"video":(78.0,"78% · generated title (simulated)"),
@@ -65,8 +65,9 @@ if BD: app.output_format_var.set("iso")
 app.busy_label.configure(text="Screenshot demonstration — controls disabled; no conversion runs in this window")
 
 def ready():
-    app._refresh_jobs()
-    app.jobs_tree.selection_set(next(iter(jobs.values()))["id"])
+    job_id = next(iter(jobs.values()))["id"]
+    app._render_job_snapshot(app._read_job_snapshot(job_id))
+    app.jobs_tree.selection_set(job_id)
     app._show_job_detail()
     def disable(widget):
         if isinstance(widget, ttk.Button): widget.configure(state="disabled")

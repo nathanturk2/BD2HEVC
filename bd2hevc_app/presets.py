@@ -256,6 +256,10 @@ def apply_named_preset_to_args(args: argparse.Namespace) -> dict[str, Any] | Non
         if encoder is not None and encoder not in HEVC_ENCODERS:
             raise ToolError(f"Preset encoder must be one of: {', '.join(HEVC_ENCODERS)}")
         set_if_default(args, "encoder", encoder, "hevc_nvenc")
+    if hasattr(args, "hardware_decode") and (decode_mode := first_present(data, "hardware_decode")) is not None:
+        if decode_mode not in ("auto", "cpu"):
+            raise ToolError("Preset hardware_decode must be auto or cpu")
+        set_if_default(args, "hardware_decode", decode_mode, None)
     if hasattr(args, "hevc_bit_depth"):
         set_if_default(args, "hevc_bit_depth", first_present(data, "hevc_bit_depth"), 8)
 
@@ -303,6 +307,7 @@ def preset_data_from_args(args: argparse.Namespace) -> dict[str, Any]:
     put_if_set(data, "stereo_audio_bitrate", getattr(args, "stereo_audio_bitrate", DEFAULT_STEREO_AUDIO_BITRATE), DEFAULT_STEREO_AUDIO_BITRATE)
     put_if_set(data, "mono_audio_bitrate", getattr(args, "mono_audio_bitrate", DEFAULT_MONO_AUDIO_BITRATE), DEFAULT_MONO_AUDIO_BITRATE)
     put_if_set(data, "encoder", getattr(args, "encoder", "hevc_nvenc"), "hevc_nvenc")
+    put_if_set(data, "hardware_decode", getattr(args, "hardware_decode", None), "auto")
     put_if_set(data, "hevc_bit_depth", getattr(args, "hevc_bit_depth", 8), 8)
     return data
 

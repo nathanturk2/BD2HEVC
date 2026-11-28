@@ -83,6 +83,69 @@ class GuiTests(unittest.TestCase):
         (disc / "BDMV/MovieObject.bdmv").write_bytes(b"fixture")
         return disc
 
+    def test_live_job_rows_match_fresh_queue_order(self):
+        app = self.app
+        first = {
+            "new-history": ("completed", 8),
+            "old-history": ("failed", 1),
+            "first": ("running", 4),
+            "waiting": ("queued", 5),
+        }
+
+        def render(states):
+            rows = {}
+            for identifier, (status, order) in states.items():
+                job = {"id": identifier, "status": status, "gui_status": status,
+                       "queue_order": order, "gui_percent": 0.0,
+                       "gui_progress": {k: 0.0 for k in ("overall", "video", "audio", "mux")}}
+                job["gui_progress"]["stage"] = "test"
+                rows[identifier] = (self.root / "job.json", job)
+            snapshot = (rows, False, None) if app._disc_kind == "BD" else (rows, [], False, None)
+            app._render_job_snapshot(snapshot)
+
+        render(first)
+        self.assertEqual(app.jobs_tree.get_children(), ("first", "waiting", "new-history", "old-history"))
+        app.jobs_tree.selection_set("old-history")
+        second = {
+            "fresh": ("queued", 7),
+            "first": ("completed", 4),
+            "new-history": ("completed", 8),
+            "old-history": ("failed", 1),
+            "waiting": ("running", 5),
+        }
+        render(second)
+        self.assertEqual(app.jobs_tree.get_children(), ("waiting", "fresh", "first", "new-history", "old-history"))
+        self.assertEqual(app.jobs_tree.selection(), ("old-history",))
+
+    def test_slow_job_snapshot_does_not_block_tk(self):
+        app = self.app
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+        heartbeat = []
+        read_snapshot = app._read_job_snapshot
+
+        def slow_snapshot(selected):
+            calls.append(threading.get_ident())
+            started.set()
+            release.wait(3)
+            return read_snapshot(selected)
+
+        with patch.object(app, "_read_job_snapshot", side_effect=slow_snapshot):
+            try:
+                app._refresh_jobs()
+                self.assertTrue(started.wait(1))
+                app._refresh_jobs()
+                app.after(0, lambda: heartbeat.append(True))
+                app.update()
+                self.assertTrue(heartbeat)
+                self.assertEqual(len(calls), 1)
+                self.assertNotEqual(calls[0], threading.get_ident())
+                self.assertTrue(app._job_refresh_running)
+                self.assertTrue(app._job_refresh_pending)
+            finally:
+                release.set()
+
     def test_typed_source_paste_preview_and_scoped_overrides(self):
         source = self.source()
         # Reproduce character-by-character editing, including pauses while typing.

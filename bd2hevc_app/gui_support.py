@@ -10,6 +10,7 @@ import re
 import subprocess
 import threading
 import tkinter as tk
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -98,6 +99,29 @@ def update_row(tree, identifier, values, tags=()):
         tree.insert("", "end", iid=identifier, values=values, tags=tags)
 
 
+def order_job_rows(tree, rows):
+    """Put running work and the FIFO queue above newest-first history."""
+    def rank(identifier):
+        _path, job = rows[identifier]
+        status = job.get("gui_status", job.get("status"))
+        if status in {"running", "canceling", "cancelling"}:
+            group = 0
+        elif status in {"queued", "paused"}:
+            group = 1
+        else:
+            return 2, 0
+        try:
+            order = Decimal(str(job.get("queue_order") or 0))
+        except InvalidOperation:
+            order = Decimal(0)
+        return group, order if order.is_finite() else 0
+
+    # The snapshot is newest-first. The stable sort retains that order in history.
+    ordered = tuple(sorted(rows, key=rank))
+    if tree.get_children() != ordered:
+        tree.set_children("", *ordered)
+
+
 def prune_rows(tree, identifiers):
     for item in tree.get_children():
         if item not in identifiers:
@@ -161,6 +185,10 @@ class WorkflowUI:
         self._operations = set()
         self._callbacks = queue.Queue()
         self._closing = False
+        self._jobs_after_id = None
+        self._job_refresh_running = False
+        self._job_refresh_pending = False
+        self._job_refresh_results = queue.Queue()
         self._path_after = None
         self._previous_source = None
         self._destination_decision = None
@@ -349,8 +377,73 @@ class WorkflowUI:
                 action()
             except Exception as exc:
                 messagebox.showerror(self.title(), str(exc), parent=self)
+        try:
+            snapshot, error = self._job_refresh_results.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            try:
+                self._finish_job_refresh(snapshot, error)
+            except Exception as exc:
+                self.report_callback_exception(type(exc), exc, exc.__traceback__)
         if not self._closing:
             self.after(50, self._drain_callbacks)
+
+    def _refresh_jobs(self):
+        if self._closing:
+            return
+        if self._jobs_after_id is not None:
+            self.after_cancel(self._jobs_after_id)
+            self._jobs_after_id = None
+        if self._job_refresh_running:
+            self._job_refresh_pending = True
+            return
+        self._job_refresh_running = True
+        selected = self._selected_job_id()
+        read_snapshot = self._read_job_snapshot
+        results = self._job_refresh_results
+
+        def load():
+            try:
+                snapshot = read_snapshot(selected)
+            except Exception as exc:
+                results.put((None, str(exc)))
+            else:
+                results.put((snapshot, None))
+
+        threading.Thread(target=load, name="gui-job-refresh", daemon=True).start()
+
+    def _finish_job_refresh(self, snapshot, error):
+        self._job_refresh_running = False
+        if self._closing:
+            return
+        try:
+            if error is None:
+                self._render_job_snapshot(snapshot)
+            else:
+                self.queue_state.configure(text=f"Queue refresh failed: {error}")
+        finally:
+            delay = 0 if self._job_refresh_pending else 1500
+            self._job_refresh_pending = False
+            self._jobs_after_id = self.after(delay, self._refresh_jobs)
+
+    def _job_selection_changed(self):
+        self._show_job_detail()
+        self._refresh_jobs()
+
+    @staticmethod
+    def _read_job_details(job, status):
+        output = job.get("output")
+        log = job.get("log")
+        work = job.get("work_root")
+        output_is_dir = bool(output and Path(output).is_dir())
+        job["gui_paths"] = (
+            output_is_dir or bool(output and Path(output).exists()),
+            output_is_dir,
+            bool(work and Path(work).is_dir()),
+            bool(log and Path(log).is_file()),
+        )
+        job["gui_error"] = job_error(job, status)
 
     def _background(self, label, action, *, show_result=False, key=None):
         key = key or label
@@ -386,19 +479,19 @@ class WorkflowUI:
                 button.state(["disabled"] if "submission" in self._operations or watching else ["!disabled"])
 
     def _update_job_actions(self, job, status):
-        output = Path(str((job or {}).get("output") or ""))
-        usable = bool(job and job.get("output") and output.exists() and status in {"passed", "completed"})
+        exists, is_dir, has_work, has_log = (job or {}).get("gui_paths", (False, False, False, False))
+        usable = exists and status in {"passed", "completed"}
         permissions = {
             "_cancel_selected": status in {"planned", "queued", "running", "paused"},
             "_resume_selected": status in {"planned", "failed", "canceled", "interrupted"},
             "_remove_selected": bool(job) and status not in {"queued", "running", "paused"},
             "_play_selected": usable,
-            "_open_selected_output": bool(job and job.get("output") and output.exists()),
-            "_open_selected_job_folder": bool(job and job.get("work_root") and Path(job["work_root"]).is_dir()),
+            "_open_selected_output": exists,
+            "_open_selected_job_folder": has_work,
             "_validate_selected": usable,
-            "_repair_selected": usable and output.is_dir(),
-            "_diagnose_selected": bool(job and job.get("output") and output.is_dir()),
-            "_open_selected_log": bool(job and job.get("log") and Path(job["log"]).is_file()),
+            "_repair_selected": usable and is_dir,
+            "_diagnose_selected": is_dir,
+            "_open_selected_log": has_log,
             "_copy_job_details": bool(job),
         }
         for command, enabled in permissions.items():

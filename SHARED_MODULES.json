@@ -4,7 +4,7 @@
   "modules": [
     {
       "module": "gui_support.py",
-      "normalized_ast_sha256": "2c0d663a43f0afb6ca9cb8a262e72d5248d218889032e48bbd4cea1858a12a35"
+      "normalized_ast_sha256": "6378dd303cb8c08358473eb4088abeee059fe11af5499dee5de457968ce832ca"
     },
     {
       "module": "udf_validation.py",

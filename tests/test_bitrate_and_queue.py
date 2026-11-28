@@ -1567,6 +1567,43 @@ class CommandConstructionTests(unittest.TestCase):
         self.assertNotIn("-bufsize:v:0", cmd)
         self.assertNotIn("-bluray-compat", cmd)
 
+    def test_vc1_sample_compares_presentation_time_and_pixels_without_duration_rounding(self) -> None:
+        with mock.patch.object(encoding, "run_cmd", side_effect=[
+            subprocess.CompletedProcess([], 0, "#tb 0: 1/90000\n0, 0, 0, 3753, 6, hash\n"),
+            subprocess.CompletedProcess([], 0, "#tb 0: 1/90000\n0, 0, 0, 3754, 6, hash\n"),
+        ]):
+            cpu = encoding.vc1_decode_signatures("ffmpeg", Path("in.m2ts"), hardware=False)
+            hardware = encoding.vc1_decode_signatures("ffmpeg", Path("in.m2ts"), hardware=True)
+        self.assertEqual(cpu, [("0", "6", "hash")])
+        self.assertEqual(cpu, hardware)
+
+    def test_vc1_cuvid_requires_a_matching_sample_and_retries_on_failure(self) -> None:
+        clip = {"video": {
+            "codec_name": "vc1",
+            "field_order": "progressive",
+            "pix_fmt": "yuv420p",
+            "target_hevc": {"mode": "compact-cq", "rate_control": "cq", "cq": 22},
+        }}
+        with TemporaryDirectory() as folder:
+            args = (Path("in.m2ts"), Path(folder) / "out.hevc", clip, {"ffmpeg": "ffmpeg"})
+            cpu = encoding.encode_to_hevc_m2ts(*args, video_only=True, hardware_decode="cpu", dry_run=True)
+            with mock.patch.object(encoding.os, "name", "nt"), contextlib.redirect_stdout(io.StringIO()):
+                with mock.patch.object(encoding, "vc1_decode_signatures", side_effect=[["frame"], ["frame"]]):
+                    with mock.patch.object(encoding, "run_cmd", side_effect=[
+                        subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0),
+                    ]) as run:
+                        used = encoding.encode_to_hevc_m2ts(*args, video_only=True, hardware_decode="auto")
+                accelerated, fallback = [call.args[0] for call in run.call_args_list]
+                self.assertLess(accelerated.index("vc1_cuvid"), accelerated.index("-i"))
+                self.assertEqual(accelerated[accelerated.index("-pix_fmt") + 1], "cuda")
+                self.assertEqual(fallback, cpu)
+                self.assertEqual(used, cpu)
+                with mock.patch.object(encoding, "vc1_decode_signatures", side_effect=[["frame"], ["different"]]):
+                    with mock.patch.object(encoding, "run_cmd") as run:
+                        used = encoding.encode_to_hevc_m2ts(*args, video_only=True, hardware_decode="auto")
+                self.assertEqual(used, cpu)
+                run.assert_called_once_with(cpu, check=True, capture=False, verbose=False)
+
     def test_deinterlace_postprocess_adds_same_rate_filter(self) -> None:
         clip_info = {
             "video": {
@@ -1686,6 +1723,29 @@ class CommandConstructionTests(unittest.TestCase):
         self.assertIn("V_MPEG4/ISO/AVC", text)
         self.assertIn("A_AC3", text)
         self.assertNotIn("A_LPCM", text)
+
+    def test_compact_audio_mux_restores_each_tracks_relative_start(self) -> None:
+        clip = {"video": {"fps": 23.976}, "audio": [
+            {"index": 1, "channels": 6, "start_time_seconds": 4200.002},
+            {"index": 2, "channels": 6, "start_time_seconds": 4198.0},
+            {"index": 3, "channels": 2, "start_time_seconds": 4197.968},
+        ]}
+        with TemporaryDirectory() as temp, mock.patch.object(muxing, "parse_tsmuxer_tracks", return_value=[]):
+            root = Path(temp)
+            source = root / "source.m2ts"
+            audio, _ = encoding.transcode_compact_audio_tracks(
+                source, root / "sample.ac3", clip, {"ffmpeg": "ffmpeg"}, dry_run=True,
+            )
+            meta = root / "sample.meta"
+            muxing.write_tsmuxer_m2ts_split_meta(
+                root / "video.hevc", source, meta, clip, {"tsmuxer": "tsmuxer"},
+                compact_audio_tracks=audio, start_time_seconds=4198.0,
+            )
+            track_lines = [line for line in meta.read_text(encoding="utf-8").splitlines() if line.startswith("A_AC3,")]
+        self.assertEqual(len(track_lines), 3)
+        self.assertTrue(track_lines[0].endswith("timeshift=2002ms"))
+        self.assertNotIn("timeshift", track_lines[1])
+        self.assertTrue(track_lines[2].endswith("timeshift=-32ms"))
 
     def test_compact_audio_tracks_are_elementary_ac3_files(self) -> None:
         clip_info = {

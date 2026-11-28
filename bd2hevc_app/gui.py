@@ -18,7 +18,7 @@ from .paths import REPORT_ROOT, STATE_ROOT
 from typing import Any, Callable
 
 from .bitrate import format_duration
-from .gui_support import (WorkflowUI, destination_path, source_path, path_text, pack_scrollable, update_row, prune_rows, set_detail, job_error)
+from .gui_support import (WorkflowUI, destination_path, source_path, path_text, pack_scrollable, update_row, order_job_rows, prune_rows, set_detail)
 
 from .config import (
     DEFAULT_DEINTERLACE_MODE,
@@ -40,6 +40,7 @@ from .queueing import (
     cmd_resume_queue,
     job_runtime_status,
     known_job_files,
+    pid_is_running,
     load_job,
     queue_is_paused,
     queue_pause_reason,
@@ -75,6 +76,7 @@ FIELD_HELP = {
     "Feature override": "Main feature follows the longest real MPLS playlist and related seamless-branched cuts, so every shared and alternate feature clip receives the override.",
     "Top N clips": "Override the longest N physical M2TS clips. This is useful for episode discs whose episodes are separate clips.",
     "Encoder": "NVENC is the fast tested default. QSV and AMF require compatible hardware; libx265 is slower but more compression-efficient.",
+    "Hardware decode": "Auto uses NVIDIA CUVID for eligible progressive VC-1 clips when the decoded sample matches CPU decoding. CPU disables hardware decoding.",
     "Bit depth": "8-bit Main is the compatibility default for 8-bit Blu-rays. Main10 can reduce banding but has stricter player requirements.",
     "Encode ahead": "Hardware encoders can encode the next clip while compact audio, muxing, navigation repair, and validation finish for earlier clips.",
     "Deinterlace": "Auto is the default and only filters streams whose source metadata is interlaced. Off disables deinterlacing; force filters all reencoded clips.",
@@ -199,8 +201,9 @@ def command_option(job: dict[str, Any], flag: str, default: str = "") -> str:
         return default
 
 
-def job_progress_snapshot(job: dict[str, Any]) -> dict[str, Any]:
-    status = job_runtime_status(job)
+def job_progress_snapshot(job: dict[str, Any], *, status: str | None = None) -> dict[str, Any]:
+    if status is None:
+        status = job_runtime_status(job)
     if status == "completed":
         return {"overall": 100.0, "video": 100.0, "audio": 100.0, "mux": 100.0, "stage": "complete", "detail": {}}
     plan_path = Path(str(job.get("plan") or ""))
@@ -305,7 +308,6 @@ class BD2HEVCApp(WorkflowUI, tk.Tk):
         self._skip_deinterlace: set[str] = set()
         self._progress_highwater: dict[str, dict[str, float]] = {}
         self._busy = 0
-        self._jobs_after_id: str | None = None
         self._watch_after_id: str | None = None
         self._watch_state = self._load_watch_state()
         self._icon_photo: tk.PhotoImage | None = None
@@ -537,6 +539,7 @@ class BD2HEVCApp(WorkflowUI, tk.Tk):
         self.override_quality_var = tk.StringVar(value="cq:18")
         self.top_n_var = tk.IntVar(value=3)
         self.encoder_var = tk.StringVar(value="hevc_nvenc")
+        self.hardware_decode_var = tk.StringVar(value="auto")
         self.bit_depth_var = tk.IntVar(value=8)
         self.encode_ahead_var = tk.BooleanVar(value=True)
         self.encode_depth_var = tk.IntVar(value=3)
@@ -558,6 +561,7 @@ class BD2HEVCApp(WorkflowUI, tk.Tk):
         self._combo(grid, 2, 2, "Bit depth", self.bit_depth_var, (8, 10))
         self._combo(grid, 3, 0, "Deinterlace", self.deinterlace_var, ("off", "auto", "force"))
         self._combo(grid, 3, 2, "Deinterlace filter", self.deinterlace_filter_var, ("bwdif", "yadif"))
+        self._combo(grid, 4, 0, "Hardware decode", self.hardware_decode_var, ("auto", "cpu"))
         pipeline = ttk.Frame(video, style="Panel.TFrame")
         pipeline.pack(fill="x", pady=(8, 0))
         ahead = ttk.Checkbutton(pipeline, text="Overlap hardware encoding with audio and muxing", variable=self.encode_ahead_var)
@@ -704,7 +708,7 @@ class BD2HEVCApp(WorkflowUI, tk.Tk):
             self.jobs_tree.heading(column, text=column.title())
             self.jobs_tree.column(column, width=widths[column], stretch=column in {"source", "output"})
         jobs_holder = pack_scrollable(self.jobs_tree, fill="both", expand=True)
-        self.jobs_tree.bind("<<TreeviewSelect>>", lambda _event: self._show_job_detail())
+        self.jobs_tree.bind("<<TreeviewSelect>>", lambda _event: self._job_selection_changed())
         for state, color in {"running": "#e2f5f2", "queued": "#fff4dd", "paused": "#edf3f6", "completed": "#e8f5e5", "failed": "#fde8e6", "canceled": "#f0edf2"}.items():
             self.jobs_tree.tag_configure(state, background=color)
         progress = ttk.Frame(panel, style="Panel.TFrame")
@@ -822,6 +826,7 @@ class BD2HEVCApp(WorkflowUI, tk.Tk):
         flags = [
             "--quality", self.general_quality_var.get().strip(),
             "--encoder", self.encoder_var.get(),
+            "--hardware-decode", self.hardware_decode_var.get(),
             "--hevc-bit-depth", str(self.bit_depth_var.get()),
             "--encode-ahead-depth", str(self.encode_depth_var.get()),
             "--deinterlace", self.deinterlace_var.get(),
@@ -1237,43 +1242,45 @@ class BD2HEVCApp(WorkflowUI, tk.Tk):
         selected = self.jobs_tree.selection() if hasattr(self, "jobs_tree") else ()
         return str(selected[0]) if selected else None
 
-    def _refresh_jobs(self) -> None:
-        if self._jobs_after_id is not None:
-            try:
-                self.after_cancel(self._jobs_after_id)
-            except tk.TclError:
-                pass
-            self._jobs_after_id = None
-        selected = self._selected_job_id()
-        self._job_rows.clear()
-        states: list[str] = []
+    @staticmethod
+    def _read_job_snapshot(selected: str | None):
+        rows = {}
         for path in known_job_files():
             job = try_load_job(path)
             if not job:
                 continue
-            status = job_runtime_status(job)
             job["job_file"] = str(path)
-            snap = job_progress_snapshot(job)
-            high = self._progress_highwater.setdefault(str(job.get("id")), {"overall": 0.0, "video": 0.0, "audio": 0.0, "mux": 0.0})
+            status = job_runtime_status(job)
+            if status == "running" and isinstance(job.get("pid"), int) and not pid_is_running(job["pid"]):
+                status = "interrupted"
+            job["gui_status"] = status
+            job["gui_progress"] = job_progress_snapshot(job, status=status)
+            identifier = str(job.get("id"))
+            if identifier == selected:
+                WorkflowUI._read_job_details(job, status)
+            rows[identifier] = (path, job)
+        return rows, queue_is_paused(), queue_pause_reason()
+
+    def _render_job_snapshot(self, snapshot) -> None:
+        self._job_rows, paused, pause_reason = snapshot
+        states: list[str] = []
+        for identifier, (_path, job) in self._job_rows.items():
+            status, snap = job["gui_status"], job["gui_progress"]
+            high = self._progress_highwater.setdefault(identifier, {"overall": 0.0, "video": 0.0, "audio": 0.0, "mux": 0.0})
             for key in high:
                 high[key] = max(high[key], float(snap[key]))
                 snap[key] = high[key]
-            job["gui_progress"] = snap
-            identifier = str(job.get("id"))
-            self._job_rows[identifier] = (path, job)
             states.append(status)
             update_row(self.jobs_tree, identifier,
                 values=(status, f"{snap['overall']:.1f}%", Path(str(job.get("source"))).name, command_option(job, "--quality", "balanced"), command_option(job, "--audio-mode", "passthrough"), job.get("output")),
                 tags=(status,),
             )
         prune_rows(self.jobs_tree, self._job_rows)
-        paused = queue_is_paused()
-        pause_reason = queue_pause_reason()
+        order_job_rows(self.jobs_tree, self._job_rows)
         pause_text = f"paused: {pause_reason}" if paused and pause_reason else ("paused" if paused else "active")
         self.queue_state.configure(text=f"Queue: {pause_text} · {states.count('running')} running · {sum(s in {'queued', 'paused'} for s in states)} queued")
         self.pause_button.configure(text="Resume queue" if paused else "Pause after current")
         self._show_job_detail()
-        self._jobs_after_id = self.after(1500, self._refresh_jobs)
 
     def _show_job_detail(self) -> None:
         identifier = self._selected_job_id()
@@ -1281,9 +1288,10 @@ class BD2HEVCApp(WorkflowUI, tk.Tk):
             self._clear_job_detail()
             return
         _path, job = self._job_rows[identifier]
-        snap = job.get("gui_progress") or job_progress_snapshot(job)
+        snap = job["gui_progress"]
+        status = job["gui_status"]
         self.overall_progress["value"] = snap["overall"]
-        self.overall_label.configure(text=f"Overall {snap['overall']:.1f}% · {job_runtime_status(job)} · {snap['stage']}")
+        self.overall_label.configure(text=f"Overall {snap['overall']:.1f}% · {status} · {snap['stage']}")
         details = snap.get("detail") or {}
         lane_text = {
             "video": f"{snap['video']:.1f}%" + (f" · {details.get('encode_file')} {details.get('encode_speed') or ''}" if details.get("encode_file") else ""),
@@ -1298,9 +1306,9 @@ class BD2HEVCApp(WorkflowUI, tk.Tk):
             f"Video: {command_option(job, '--quality', 'balanced')} · {command_option(job, '--encoder', 'hevc_nvenc')} · Main{command_option(job, '--hevc-bit-depth', '8')}\n"
             f"Audio: {command_option(job, '--audio-mode', 'passthrough')} · Profile: {command_option(job, '--uhd-profile', 'library')}\nLog: {job.get('log')}"
         )
-        error = job_error(job, job_runtime_status(job))
+        error = job.get("gui_error")
         set_detail(self.job_detail, (f"Error: {error}\n" if error else "") + text)
-        self._update_job_actions(job, job_runtime_status(job))
+        self._update_job_actions(job, status)
 
     def _toggle_queue(self) -> None:
         self._set_queue_paused(not queue_is_paused())
@@ -1391,6 +1399,7 @@ class BD2HEVCApp(WorkflowUI, tk.Tk):
     def _preset_fields(self):
         return {
             "quality": self.general_quality_var, "encoder": self.encoder_var, "hevc_bit_depth": self.bit_depth_var,
+            "hardware_decode": self.hardware_decode_var,
             "deinterlace": self.deinterlace_var, "deinterlace_filter": self.deinterlace_filter_var,
             "audio_mode": self.audio_mode_var, "stereo_audio_bitrate": self.stereo_rate_var, "mono_audio_bitrate": self.mono_rate_var,
             "encode_ahead": self.encode_ahead_var, "encode_ahead_depth": self.encode_depth_var,
