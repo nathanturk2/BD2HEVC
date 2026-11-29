@@ -69,6 +69,37 @@ class VideoNavigationTests(unittest.TestCase):
                     [(pts & ~511, spn) for pts, spn in points],
                 )
 
+    def test_multi_angle_conversion_preserves_every_variant(self):
+        from bd2hevc_app.core import clip_needs_compact_audio_remux
+
+        playlist = bytearray(mpls())
+        playitem = 30
+        playlist[playitem + 12] |= 0x10
+        playlist[playitem + 34:playitem + 34] = b"\x02\x01" + b"00002M2TS\x00"
+        playlist[playitem:playitem + 2] = (len(playlist) - playitem - 2).to_bytes(2, "big")
+        navigation.write_be32(playlist, 20, len(playlist) - 24)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            target = root / "BDMV/PLAYLIST/00001.mpls"
+            target.parent.mkdir(parents=True)
+            target.write_bytes(playlist)
+            clips = [{"file": f"0000{ordinal}.m2ts", "action": "reencode"} for ordinal in (1, 2, 3)]
+            self.assertEqual(navigation.preserve_multi_angle_clips(root, clips), ["00001.m2ts", "00002.m2ts"])
+            self.assertEqual([clip["action"] for clip in clips], ["copy", "copy", "reencode"])
+            self.assertFalse(clip_needs_compact_audio_remux(
+                {**clips[0], "video": {"codec_name": "h264"}, "audio": [{"codec_name": "ac3", "channels": 6}]}
+            ))
+
+    def test_angle_switch_flags_require_real_replacement_keyframes(self):
+        original = self._multi_stream_clpi()
+        points = [(377820000, 4), (377910090, 72), (378000180, 100)]
+        angles = {points[0][0] & ~511, points[2][0] & ~511}
+        patched = navigation.rebuild_clpi_seek_maps(original, {0x1011: points}, angle_points={0x1011: angles})
+        entry, = navigation.parse_clpi_cpi_entries(patched)
+        self.assertEqual({pts for pts, _, flag in navigation.iter_clpi_seek_points(entry) if flag["angle_change"]}, angles)
+        with self.assertRaisesRegex(ToolError, "original angle switch times"):
+            navigation.rebuild_clpi_seek_maps(original, {0x1011: points}, angle_points={0x1011: {512}})
+
     def test_clpi_can_have_no_seek_table(self):
         data = bytearray(b"HDMV0200" + bytes(28))
         navigation.write_be32(data, 16, 28)

@@ -44,6 +44,58 @@ def replace_in_range(data: bytearray, start: int, end: int, old: bytes, new: byt
     return count
 
 
+def mpls_angle_groups(data: bytes) -> list[tuple[str, ...]]:
+    """Return alternate clip IDs together, including the default angle."""
+    if not data.startswith(b"MPLS") or len(data) < 20:
+        return []
+    start = read_be32(data, 8)
+    if start < 20 or start + 10 > len(data):
+        return []
+    end = start + 4 + read_be32(data, start)
+    pos = start + 10
+    groups = []
+    for _ in range(read_be16(data, start + 6)):
+        item_end = pos + 2 + read_be16(data, pos)
+        if pos + 14 > item_end or item_end > min(end, len(data)):
+            break
+        if data[pos + 12] & 0x10:
+            if pos + 36 > item_end:
+                raise ToolError("Truncated MPLS angle table")
+            count = data[pos + 34]
+            if count < 1 or pos + 36 + 10 * (count - 1) > item_end:
+                raise ToolError("Invalid MPLS angle count")
+            ids = [data[pos + 2:pos + 7]]
+            ids.extend(data[p:p + 5] for p in range(pos + 36, pos + 36 + 10 * (count - 1), 10))
+            if any(len(clip_id) != 5 or not clip_id.isdigit() for clip_id in ids):
+                raise ToolError("Invalid clip identifier in MPLS angle table")
+            if count > 1:
+                groups.append(tuple(clip_id.decode("ascii") for clip_id in ids))
+        pos = item_end
+    return groups
+
+
+def multi_angle_clip_ids(disc_root: Path) -> set[str]:
+    playlist_folder = disc_root / "BDMV" / "PLAYLIST"
+    return {
+        clip_id
+        for playlist in playlist_folder.glob("*.mpls")
+        for group in mpls_angle_groups(playlist.read_bytes())
+        for clip_id in group
+    }
+
+
+def preserve_multi_angle_clips(disc_root: Path, clips: list[dict[str, Any]]) -> list[str]:
+    protected = multi_angle_clip_ids(disc_root)
+    preserved = []
+    for clip in clips:
+        filename = str(clip.get("file") or "")
+        if Path(filename).stem in protected:
+            clip["action"] = "copy"
+            clip["preserve_multi_angle"] = True
+            preserved.append(filename)
+    return sorted(preserved)
+
+
 def parse_mpls_play_items(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
@@ -750,7 +802,7 @@ def packet_seek_points(lines: list[str]) -> list[tuple[int, int]]:
 
 
 def _encode_seek_map(
-    entry: dict[str, Any], points: list[tuple[int, int]], offset: int,
+    entry: dict[str, Any], points: list[tuple[int, int]], offset: int, angle_times: set[int],
 ) -> tuple[bytes, bytes]:
     if not points or len(points) >= 1 << 18:
         raise ToolError("Seek-index rebuild requires a valid keyframe list")
@@ -762,7 +814,6 @@ def _encode_seek_map(
     coarse = bytearray()
     fine = bytearray()
     previous = None
-    angle_times = {pts for pts, _, old in iter_clpi_seek_points(entry) if old["angle_change"]}
     if angle_times.difference(pts & ~511 for pts, _ in points):
         raise ToolError("Output video no longer has keyframes at the original angle switch times")
     for index, (pts, spn) in enumerate(points):
@@ -783,7 +834,7 @@ def _encode_seek_map(
 
 
 def _space_seek_points(
-    entry: dict[str, Any], points: list[tuple[int, int]], *, use_original_spacing: bool,
+    entry: dict[str, Any], points: list[tuple[int, int]], angle_times: set[int], *, use_original_spacing: bool,
 ) -> list[tuple[int, int]]:
     """Limit spacing to three seconds or the measured source spacing."""
     times = [pts for pts, _ in points]
@@ -792,7 +843,6 @@ def _space_seek_points(
     if use_original_spacing:
         # Original CPI timestamps were rounded down in units of 512 ticks.
         max_gap = max(max_gap, max((b[0] - a[0] + 511 for a, b in zip(old_points, old_points[1:])), default=0))
-    angle_times = {pts for pts, _, old in old_points if old["angle_change"]}
     boundaries = [i for i, pts in enumerate(times) if i and (pts & ~511) in angle_times]
     if not boundaries and len(entry["fine"]) == 1 and times[-1] - times[0] <= 270_000:
         return points[:1]
@@ -813,6 +863,7 @@ def rebuild_clpi_seek_maps(
     *,
     preserve_size: bool = False,
     allow_spacing: bool = False,
+    angle_points: dict[int, set[int]] | None = None,
 ) -> bytes:
     """Rebuild each recorded video PID's CPI table in its existing stream order."""
     offsets = clpi_offsets(data)
@@ -830,6 +881,14 @@ def rebuild_clpi_seek_maps(
                for entry in removed):
             raise ToolError("Cannot remove an absent CPI map with an unknown stream type or angle switch points")
     retained = [entry for entry in entries if entry["pid"] in maps]
+    angle_points = angle_points or {}
+    if not angle_points.keys() <= maps.keys() or any(not points for points in angle_points.values()):
+        raise ToolError("Replacement angle flags require recorded video and shared keyframes")
+    angle_times = {
+        entry["pid"]: angle_points.get(
+            entry["pid"], {pts for pts, _, fine in iter_clpi_seek_points(entry) if fine["angle_change"]}
+        ) for entry in retained
+    }
 
     def index_block_for(points_by_pid):
         index_block = bytearray(data[start : start + 7])
@@ -837,7 +896,8 @@ def rebuild_clpi_seek_maps(
         tables = bytearray()
         for entry in retained:
             offset = 2 + 12 * len(retained) + len(tables)
-            header, table = _encode_seek_map(entry, points_by_pid[entry["pid"]], offset)
+            pid = entry["pid"]
+            header, table = _encode_seek_map(entry, points_by_pid[pid], offset, angle_times[pid])
             index_block.extend(header)
             tables.extend(table)
         index_block.extend(tables)
@@ -849,7 +909,9 @@ def rebuild_clpi_seek_maps(
             if len(index_block) <= end - start:
                 break
             spaced = {
-                entry["pid"]: _space_seek_points(entry, maps[entry["pid"]], use_original_spacing=use_original_spacing)
+                entry["pid"]: _space_seek_points(
+                    entry, maps[entry["pid"]], angle_times[entry["pid"]], use_original_spacing=use_original_spacing,
+                )
                 for entry in retained
             }
             index_block = index_block_for(spaced)

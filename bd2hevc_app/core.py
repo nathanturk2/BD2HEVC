@@ -87,6 +87,7 @@ from .muxing import (
 )
 from .navigation import (
     main_feature_selection,
+    multi_angle_clip_ids,
     patch_clpi_for_output,
     patch_navigation_for_hevc,
     restore_source_clpi,
@@ -1392,7 +1393,10 @@ def finalize_clone_clip_context(ctx: dict[str, Any], tools: dict[str, Any], args
 
 
 def clip_needs_compact_audio_remux(clip: dict[str, Any]) -> bool:
-    return clip.get("action") != "reencode" and bool(clip.get("video")) and bool(compact_audio_source_streams(clip))
+    return (
+        not clip.get("preserve_multi_angle") and clip.get("action") != "reencode"
+        and bool(clip.get("video")) and bool(compact_audio_source_streams(clip))
+    )
 
 
 def compact_audio_stream_matches_target(
@@ -2359,6 +2363,11 @@ def cmd_remux_replacements(args: argparse.Namespace) -> int:
             video = info.get("video") or {}
             if video.get("codec_name") == "hevc" and float(info.get("duration") or 0) > SECONDS_REENCODE_THRESHOLD:
                 clip_names.append(clip.name)
+    protected = multi_angle_clip_ids(source_root)
+    matched = {name for name in clip_names if Path(name).stem in protected}
+    if args.clips and matched:
+        raise ToolError("Multi-angle clips require a synchronized group repair: " + ", ".join(sorted(matched)))
+    clip_names = [name for name in clip_names if name not in matched]
     reports = []
     for name in clip_names:
         source_clip = source_stream / name
@@ -2407,6 +2416,10 @@ def cmd_reencode_replacements(args: argparse.Namespace) -> int:
         clip_names = [clip if clip.lower().endswith(".m2ts") else f"{clip}.m2ts" for clip in args.clips]
     else:
         raise ToolError("reencode-replacements requires --clips so it cannot accidentally reencode an entire disc")
+    protected = multi_angle_clip_ids(source_root)
+    matched = {name for name in clip_names if Path(name).stem in protected}
+    if matched:
+        raise ToolError("Multi-angle clips require a synchronized group repair: " + ", ".join(sorted(matched)))
     reports = []
     for name in clip_names:
         source_clip = source_stream / name
@@ -2480,7 +2493,10 @@ def cmd_repair_compact_audio(args: argparse.Namespace) -> int:
     stereo_bitrate = stereo_audio_bitrate_from_args(args)
     mono_bitrate = mono_audio_bitrate_from_args(args)
     selected: list[dict[str, Any]] = []
+    protected = multi_angle_clip_ids(output_root)
     for clip in candidates:
+        if Path(str(clip.get("file") or "")).stem in protected:
+            continue
         reasons = compact_audio_repair_reasons(
             clip,
             stereo_audio_bitrate=stereo_bitrate,

@@ -9,7 +9,7 @@ from .bitrate import safe_float
 from .config import SECONDS_REENCODE_THRESHOLD
 from .encoding import encode_to_hevc_m2ts
 from .muxing import author_m2ts_split, first_video_track_id, reference_start_time
-from .navigation import restore_source_clpi
+from .navigation import multi_angle_clip_ids, restore_source_clpi
 from .output import replace_file_with_retry
 from .progress import normalize_clip_name, output_matches_hevc_bit_depth
 from .scan import inspect_clip
@@ -183,8 +183,13 @@ def select_output_repair_clips(
     names = [normalize_clip_name(clip) for clip in requested_clips] if requested_clips else [
         path.name for path in sorted(source_stream.glob("*.m2ts"))
     ]
+    protected = multi_angle_clip_ids(source_root)
     selected: list[dict[str, Any]] = []
     for name in names:
+        if Path(name).stem in protected:
+            if requested_clips:
+                raise ToolError(f"Multi-angle clip {name} requires a synchronized group repair")
+            continue
         source_clip = source_stream / name
         output_clip = output_stream / name
         if not source_clip.exists():

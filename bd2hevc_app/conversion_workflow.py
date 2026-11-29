@@ -4,6 +4,8 @@ import argparse
 from pathlib import Path
 from typing import Any, Callable
 
+from .navigation import preserve_multi_angle_clips
+
 def _convert_clone_streams_in_place(args: argparse.Namespace, tools: dict[str, Any], *, services) -> dict[str, Any]:
     if args.uhd_scale or args.skip_audio or args.skip_subtitles:
         raise services.ToolError("--uhd-scale, --skip-audio, and --skip-subtitles are only supported by movie-only mode")
@@ -25,6 +27,9 @@ def _convert_clone_streams_in_place(args: argparse.Namespace, tools: dict[str, A
     main_title_cq_override = (quality_overrides or {}).get("main_title_cq")
     top_n_cq_override = (quality_overrides or {}).get("top_n_cq")
     copy_clip_overrides = services.apply_clip_copy_overrides(scan.get("clips", []), getattr(args, "copy_clips", None))
+    preserved_angles = preserve_multi_angle_clips(source, inventory)
+    if preserved_angles:
+        scan.setdefault("planning", {})["preserved_multi_angle_clips"] = preserved_angles
     postprocess = services.apply_deinterlace_plan(scan.get("clips", []), args)
     disc_fit = services.fit_reencoded_clips_to_disc_size(
         source,

@@ -35,6 +35,7 @@ class UdfImage:
         if number(logical, 256, 2) or number(fsd, 408, 2):
             raise UdfValidationError("Unsupported file set partition reference")
         self.files: dict[str, dict] = {}
+        self.directories: set[str] = set()
         self._seen: set[int] = set()
         self._walk(number(fsd, 404), "", 0)
 
@@ -117,6 +118,7 @@ class UdfImage:
                 path = parent + "/" + name if parent else name
                 child = number(data, pos + 24)
                 if flags & 2:
+                    self.directories.add(path)
                     self._walk(child, path, depth + 1)
                 else:
                     if path in self.files:
