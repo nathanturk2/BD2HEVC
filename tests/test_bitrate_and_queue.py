@@ -2767,6 +2767,28 @@ class CommandConstructionTests(unittest.TestCase):
 
         self.assertTrue(info["video"]["sparse_timestamp_video"])
         self.assertEqual(info["video"]["decoded_frame_count"], 14)
+        self.assertEqual(info["action"], "copy")
+
+        with (
+            mock.patch.object(scan, "ffprobe_streams", return_value=probe),
+            mock.patch.object(scan, "count_video_frames", return_value=2),
+        ):
+            still = scan.inspect_clip(Path("00018.m2ts"), {"ffprobe": "ffprobe"})
+
+        self.assertTrue(still["video"]["preserved_sparse_still"])
+        self.assertEqual(still["action"], "copy")
+        with mock.patch.object(validation, "inspect_clip", return_value=still):
+            self.assertTrue(validation.validate_clip(None, Path("00018.m2ts"), {})["ok"])
+            self.assertFalse(validation.validate_clip(None, Path("00018.m2ts"), {}, require_hevc="always")["ok"])
+
+        with (
+            mock.patch.object(scan, "ffprobe_streams", return_value=probe),
+            mock.patch.object(scan, "count_video_frames", return_value=1560),
+        ):
+            normal = scan.inspect_clip(Path("00019.m2ts"), {"ffprobe": "ffprobe"})
+
+        self.assertFalse(normal["video"]["sparse_timestamp_video"])
+        self.assertEqual(normal["action"], "reencode")
 
 
 class LinuxCompatibilityTests(unittest.TestCase):

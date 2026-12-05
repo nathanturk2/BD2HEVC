@@ -658,7 +658,14 @@ def inspect_clip(
                         "sparse_final_hold_seconds": round(sparse_frame_interval, 6) if sparse_frame_interval else None,
                     }
                 )
-        if (duration or 0) > SECONDS_REENCODE_THRESHOLD and codec_name != "hevc":
+        video_info = info["video"]
+        if not audio and video_info.get("sparse_timestamp_video"):
+            # Menu stills can signal their hold with widely separated packet timestamps.
+            # A raw elementary stream mux collapses that hold into a few frame periods.
+            video_info["preserved_sparse_still"] = True
+            action = "copy"
+            info["warnings"].append("Preserving sparse silent still with its original packet timing")
+        elif (duration or 0) > SECONDS_REENCODE_THRESHOLD and codec_name != "hevc":
             action = "reencode"
         elif (duration or 0) > SECONDS_REENCODE_THRESHOLD:
             action = "already_hevc"

@@ -50,7 +50,12 @@ def validate_clip(
     result["output_probe"] = out
     video = out.get("video") or {}
     duration = out.get("duration") or 0
-    if require_hevc == "always" or (require_hevc == "over-threshold" and duration > SECONDS_REENCODE_THRESHOLD):
+    expect_hevc = require_hevc == "always" or (
+        require_hevc == "over-threshold"
+        and duration > SECONDS_REENCODE_THRESHOLD
+        and not video.get("preserved_sparse_still")
+    )
+    if expect_hevc:
         result["checks"].append(
             {
                 "name": "video_is_hevc",
